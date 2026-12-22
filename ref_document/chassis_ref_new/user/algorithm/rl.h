@@ -27,6 +27,7 @@ bool rl_actor(RlNetwork *net, const float obs[31], float action[6]);
 bool rl_getup_model_available(void);
 bool rl_getup_actor(RlNetwork *net, const float obs[31], float action[6]);
 bool rl_getup_selftest(RlNetwork *net);
+void rl_seated_reset(void); /* State of the paired residual shadow actors. */
 typedef bool (*RlActorFn)(RlNetwork *net, const float obs[31], float action[6]);
 bool rl_policy_step_actor(RlController *c, const RlMeasurement *m, const float request[3], float dt, RlActorFn actor);
 bool rl_set_action(RlController *c, const float action[6]);

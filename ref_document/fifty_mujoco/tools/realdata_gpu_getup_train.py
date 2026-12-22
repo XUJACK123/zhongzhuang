@@ -33,6 +33,7 @@ def main():
     p.add_argument('--seed',type=int,default=550000);p.add_argument('--initial-std',type=float)
     p.add_argument('--eval-seed-base',type=int);p.add_argument('--eval-seeds',type=int,default=8)
     p.add_argument('--deadline-monotonic',type=float,default=float('inf'))
+    p.add_argument('--reuse-rollout',action='store_true',help='Reuse CUDA rollout buffers across updates (experimental)')
     args=p.parse_args();torch.set_num_threads(1);torch.manual_seed(args.seed);torch.cuda.manual_seed_all(args.seed)
     cfg=json.loads(args.config.read_text())
     if args.eval_seed_base is None:
@@ -74,15 +75,16 @@ def main():
     contract={'schema':'realdata_gpu_supported_getup31_v1','configuration':cfg,
               'balance_checkpoint':str(args.balance.resolve()),'balance_sha256':digest(args.balance),
               'initial_checkpoint_sha256':digest(initial_path),'reset_range':args.reset_range,
-              'settle_seconds':args.settle_seconds,'domain':args.domain,'source_sha256':{n:digest(PROJECT/n) for n in files},
+              'settle_seconds':args.settle_seconds,'domain':args.domain,'source_sha256':{n:digest(Path(__file__) if n==files[0] else PROJECT/n) for n in files},
               'seed':args.seed,'envs':args.envs,'actor_lr':args.actor_lr,'warmup':args.warmup,
               'anchor_coefficient':args.anchor_coefficient,
               'learner_phases':['GETUP','HANDOFF'],'excluded_phases':['STOP','BALANCE'],
               'balance_transition':'coalesce frozen 10 s outcome onto final learner transition',
+              'reuse_rollout':args.reuse_rollout,
               'physics_backend':'GPU MuJoCo Warp; CPU C-observer evaluation required',
               'critic':'31D task-specific critic, no privileged actor input'}
     for name in files:
-        target=args.out/'source'/name;target.parent.mkdir(exist_ok=True,parents=True);shutil.copy2(PROJECT/name,target)
+        target=args.out/'source'/name;target.parent.mkdir(exist_ok=True,parents=True);shutil.copy2(Path(__file__) if name==files[0] else PROJECT/name,target)
     (args.out/'contract.json').write_text(json.dumps(contract,indent=2))
     update=transitions=physical_ticks=0;stopped=False;start=time.monotonic()
     if args.resume:
@@ -117,16 +119,21 @@ def main():
     max_ticks=math.ceil((args.settle_seconds+cfg['success']['getup_timeout_s']
                          +cfg['success']['blend_s']+cfg['success']['balance_s']+1.)/.01)
     N=args.envs;device='cuda';indices=torch.arange(N,device=device)
+    shapes={'observation':(31,),'action':(6,),'mean':(6,),'std':(6,),
+            'log_prob':(),'value':(),'reward':(),'next_value':()}
+    rollout=None
     try:
         with (args.out/'rows.jsonl').open('a') as log:
             for _ in range(args.updates):
                 if stopped or time.monotonic()>=deadline:break
                 env.reset();count=torch.zeros(N,device=device,dtype=torch.long)
-                shapes={'observation':(31,),'action':(6,),'mean':(6,),'std':(6,),
-                        'log_prob':(),'value':(),'reward':(),'next_value':()}
-                rollout={k:torch.zeros((T,N,*shape),device=device) for k,shape in shapes.items()}
-                rollout['terminated']=torch.ones((T,N),device=device,dtype=torch.bool)
-                rollout['truncated']=torch.zeros((T,N),device=device,dtype=torch.bool)
+                if rollout is None or not args.reuse_rollout:
+                    rollout={k:torch.zeros((T,N,*shape),device=device) for k,shape in shapes.items()}
+                    rollout['terminated']=torch.ones((T,N),device=device,dtype=torch.bool)
+                    rollout['truncated']=torch.zeros((T,N),device=device,dtype=torch.bool)
+                else:
+                    for key, buffer in rollout.items():
+                        buffer.fill_(key == 'terminated')
                 sample_start=time.monotonic();steps=0
                 with torch.no_grad():
                     for step in range(max_ticks):
@@ -171,6 +178,7 @@ def main():
                 failure_counts=Counter(FAILURES.get(int(v),str(int(v))) for v in env.first_failure.cpu().tolist())
                 row={'update':update,'transitions':transitions,'physical_policy_ticks':physical_ticks,'wall_s':time.monotonic()-start,
                      'sampling_s':sample_s,'optimization_s':optimization_s,'learner_steps_per_s':valid_count/sample_s,
+                     'terminal_bonus_sum':float(bonus[valid_world].sum()),
                      'cohort_steps':steps,'cohort_successes':int((env.phase==5).sum()),'cohort_trials':N,
                      'failures':dict(failure_counts),'minimum_balance_ticks':float(env.balance_time.min()/.01),
                      'maximum_balance_ticks':float(env.balance_time.max()/.01),

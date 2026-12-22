@@ -3,6 +3,19 @@
 #include <string.h>
 void startup_step(StartupControl *s, uint32_t now, bool active, bool ready, bool balance_safe, bool actor_available) {
     if (!active) { memset(s,0,sizeof(*s)); return; }
+#ifdef ROBOT_CONTINUOUS_STANDING
+    /* Keep one controller running through the full supported acquisition window.
+     * Board readiness remains available as telemetry and does not switch policies. */
+    (void)ready;(void)balance_safe;
+    if (s->phase==STARTUP_STOP) {
+        s->since=now;
+        s->phase=actor_available ? STARTUP_GETUP : STARTUP_FAILED;
+        if (!actor_available) s->failure=STARTUP_MODEL_MISSING;
+    }
+    s->torque_scale=s->phase==STARTUP_FAILED ? 0 : (float)(now-s->since)/200;
+    if(s->torque_scale>1) s->torque_scale=1;
+    return;
+#endif
     if (s->phase==STARTUP_FAILED) return;
     if (s->phase==STARTUP_STOP) {
         s->since=now;

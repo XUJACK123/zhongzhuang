@@ -394,3 +394,12 @@ Live Watch，改用 `python tools/monitor_can.py --fast` 事后核对计数。
 
 烧录后mode=STOP、inhibit=0、ready=1、S1中档，使能及非零输出均0；尚未发测试请求。等待一次真实下档再回中档完成新启动解锁。计划用保持最后1秒的编码器记录判断：双膝最大目标误差≤1°、各膝峰峰变化≤1°、各髋最大入口偏差≤2°，并单独报告20 Nm饱和比例。这是本次诊断判据，不是整车平衡验收。
 <!-- SUSPENDED_HOLD_20261117_END -->
+## 2026-11-19 有支撑坐地起身试验
+
+本次板上镜像使用 `build/seated_supported_getup/build/rl/wheel_leg_rl.elf`，构建入口为 `python tools/stage_supported_getup.py` 后执行 `mingw32-make -C build/seated_supported_getup`。配套主机验收入口为 `python tools/verify_supported_getup.py`，显式烧录工具为 `python tools/flash_supported_getup.py --execute`。该工具核对验收的二进制摘要、烧录前下档STOP、旧镜像备份、烧录校验和新固件的零命令待命状态。
+
+实体S1下档后转中档、摇杆回中，接受一次坐地起身。起点四个腿关节相对已采坐地姿态各允许15°偏差。回下档、上档、遥控失联或摇杆离中停止。单次接受后锁定，后续拨档不会重复出力。起身保持模型的12 s时限，完成10 s平衡后结束，整次另有25 s上限。原400 ms/8°短时试验判据由本模式替代，关节范围、倾角、CAN、温度、反馈和时序检查保持生效。腿和轮名义力矩上限分别20/2 N·m，实物轴端力矩仍依赖名义Kt。
+
+`tools/capture_supported_getup.py`只读守候和导出板内单次记录。当前schema2的前400 ms与停机后200 ms按2 ms采样，中段200 ms采样；448帧内保存本次停止位、角速度、关节速度和传感器时间戳。记录电调反馈电流、限幅命令、实际CAN提交掩码和字节、关节位置、姿态、阶段与故障。停机末端的限幅计算值可能保留前次结果，应结合提交掩码和CAN字节判断当时是否发送。主机验收与构建结果不能代替实物动作记录。试验原始文件见 `real_data_collection/supported_getup_field_20261119_194659`，当前结果以该目录和上级进度文件为准。
+
+

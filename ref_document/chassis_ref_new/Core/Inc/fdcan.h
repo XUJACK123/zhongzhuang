@@ -16,6 +16,7 @@ typedef struct {
     uint32_t received, other, tx_error, rx_error, bus_off, last_error;
     uint32_t tx_queued, nonzero_torque_frames, enable_commands, status_samples;
     CanMonitorNode node[6];
+    uint32_t cancel_pending, cancel_errors;
 } CanMonitor;
 extern volatile CanMonitor g_can_monitor;
 #endif

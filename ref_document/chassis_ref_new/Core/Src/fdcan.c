@@ -1,6 +1,8 @@
 #include "fdcan.h"
 #include "chassis.h"
 #include "can_tx_age.h"
+#include "robot_config.h"
+#include "can_command_allowed.h"
 FDCAN_HandleTypeDef hfdcan2;
 volatile uint32_t g_can_tx_fail, g_can_rx_overflow;
 static CanTxAge tx_age;
@@ -38,6 +40,7 @@ bool can2_init(void) {
         HAL_FDCAN_Start(&hfdcan2)==HAL_OK;
 }
 bool can2_send(uint16_t id, const uint8_t d[8]) {
+    if (!can_command_allowed(id,d)) return false;
     FDCAN_TxHeaderTypeDef h={0};
     h.Identifier=id; h.IdType=FDCAN_STANDARD_ID; h.TxFrameType=FDCAN_DATA_FRAME;
     h.DataLength=FDCAN_DLC_BYTES_8; h.ErrorStateIndicator=FDCAN_ESI_ACTIVE;
@@ -53,12 +56,30 @@ bool can2_send(uint16_t id, const uint8_t d[8]) {
     } else if (id>=1 && id<=4 && d[0]==0xff && d[7]==0xfc) ++g_can_monitor.enable_commands;
     return true;
 }
-void can2_cancel_pending(void) { (void)HAL_FDCAN_AbortTxRequest(&hfdcan2,0xffffffffU);can_tx_age_clear(&tx_age); }
+static bool abort_slots(uint32_t mask) {
+    return HAL_FDCAN_AbortTxRequest(&hfdcan2,mask)==HAL_OK;
+}
+static void request_cancel(uint32_t mask) {
+    bool submitted=can_tx_cancel(&tx_age,mask,abort_slots);
+    g_can_monitor.cancel_pending = tx_age.cancel_mask;
+    if (!submitted) {
+        ++g_can_monitor.cancel_errors;
+        ++g_can_tx_fail;
+    }
+}
+void can2_cancel_pending(void) {
+    uint32_t pending=hfdcan2.Instance->TXBRP;
+    can_tx_reconcile(&tx_age,pending);
+    request_cancel(pending);
+}
 bool can2_healthy(void) {
-    uint32_t expired=can_tx_age_expired(&tx_age,hfdcan2.Instance->TXBRP,HAL_GetTick());
-    if(expired) {
-        if(HAL_FDCAN_AbortTxRequest(&hfdcan2,expired)!=HAL_OK) {++g_can_tx_fail;return false;}
-        tx_age.nonzero_mask&=~expired;
+    uint32_t pending=hfdcan2.Instance->TXBRP;
+    uint32_t cancel=can_tx_reconcile(&tx_age,pending);
+    cancel |= can_tx_age_expired(&tx_age,pending,HAL_GetTick());
+    g_can_monitor.cancel_pending=cancel;
+    if (cancel) {
+        request_cancel(cancel);
+        return false;
     }
     FDCAN_ProtocolStatusTypeDef s={0}; FDCAN_ErrorCountersTypeDef c={0};
     if (HAL_FDCAN_GetProtocolStatus(&hfdcan2,&s)!=HAL_OK ||

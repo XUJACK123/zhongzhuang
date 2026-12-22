@@ -6,6 +6,8 @@ knee limits and the 20/2 Nm motor command caps are retained.
 from __future__ import annotations
 
 import ctypes as c
+from functools import lru_cache
+import sys
 import hashlib
 import json
 import math
@@ -52,6 +54,23 @@ def spring_force(length, rate, cfg):
     return max(0., elastic + dissipative)
 
 
+_RUNTIME_FUNCTIONS = ("estimator_update_qualified", "rl_manage_reference", "rl_motor_to_joint", "rl_policy_step")
+
+
+@lru_cache(maxsize=8)
+def _validate_candidate_binary(path, file_identity):
+    # Check in a child so a malformed DLL cannot stay mapped in the training worker.
+    subprocess.run([sys.executable, "-c",
+                    "import ctypes,sys; lib=ctypes.CDLL(sys.argv[1]); "
+                    "[getattr(lib,n) for n in sys.argv[2:]]",
+                    str(path), *_RUNTIME_FUNCTIONS], check=True, capture_output=True)
+
+
+def _check_candidate_file(path):
+    stat = path.stat()
+    _validate_candidate_binary(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+
+
 def candidate_runtime(radius):
     """Build actual C estimator with the candidate wheel scale in a temp copy."""
     firmware = PROJECT_ROOT.parent / "chassis_ref_new"
@@ -65,22 +84,45 @@ def candidate_runtime(radius):
     digest = hashlib.sha256(b"".join(raw.values())).hexdigest()[:24]
     root = Path(tempfile.gettempdir()) / "fifty_realdata_runtime" / digest
     target = root / "runtime.so"
-    if not target.exists():
-        for name, data in raw.items():
-            path = root/name
-            path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_bytes(data)
-        temporary = root / f"runtime.{os.getpid()}.so"
-        subprocess.run(["cc", "-std=c11", "-O2", "-shared", "-fPIC", "-I"+str(root/"user"),
-                        str(root/"user/state_estimator.c"), str(root/"user/algorithm/rl.c"),
-                        str(root/"user/algorithm/model/model.c"), "-lm", "-o", str(temporary)], check=True)
-        os.replace(temporary, target)
-    # Reuse the authoritative ctypes function signatures, not its wheel scale.
-    reference, result = load_runtime(), c.CDLL(str(target))
-    for name in ("estimator_update_qualified", "rl_manage_reference", "rl_motor_to_joint", "rl_policy_step"):
-        getattr(result, name).argtypes = getattr(reference, name).argtypes
-        getattr(result, name).restype = getattr(reference, name).restype
-    return result
+    root.mkdir(parents=True, exist_ok=True)
+    reference = load_runtime()
+
+    def checked_library(path):
+        library = c.CDLL(str(path))
+        for name in _RUNTIME_FUNCTIONS:
+            function = getattr(library, name)
+            function.argtypes = getattr(reference, name).argtypes
+            function.restype = getattr(reference, name).restype
+        return library
+
+    with (root / "build.lock").open("a+b") as lock:
+        # Both kernel locks are released when the file descriptor closes.
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if target.exists():
+            try:
+                _check_candidate_file(target)
+                return checked_library(target)
+            except (OSError, AttributeError, subprocess.CalledProcessError):
+                pass
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            stage = Path(scratch)
+            for name, data in raw.items():
+                path = stage / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(data)
+            temporary = stage / "runtime.so"
+            subprocess.run(["cc", "-std=c11", "-O2", "-shared", "-fPIC", "-I"+str(stage/"user"),
+                            str(stage/"user/state_estimator.c"), str(stage/"user/algorithm/rl.c"),
+                            str(stage/"user/algorithm/model/model.c"), "-lm", "-o", str(temporary)], check=True)
+            _check_candidate_file(temporary)
+            os.replace(temporary, target)
+            return checked_library(target)
 
 
 class RealDataHardwareEnv31(QualifiedHardwareEnv31):

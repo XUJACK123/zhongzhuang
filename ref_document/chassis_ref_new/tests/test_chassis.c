@@ -18,7 +18,7 @@ RemoteControl g_remote;
 UART_HandleTypeDef huart5;
 static uint32_t now,cycle_count,nonzero_frames,enable_frames,cancel_count;
 static uint16_t raw_counts[6];
-static bool tx_fail,enabled;
+static bool tx_fail,fail_next_wheel,enabled;
 static unsigned snapshots,late_remote_change;
 static bool advance_snapshot_clock;
 #if !ROBOT_STAND_ENTRY_ONLY
@@ -43,6 +43,7 @@ void board_watchdog_feed(void) {}
 bool can2_healthy(void) { return true; }
 void can2_cancel_pending(void) { ++cancel_count; }
 bool can2_send(uint16_t id,const uint8_t d[8]) {
+    if (id==0x200 && fail_next_wheel) { fail_next_wheel=false; ++g_can_tx_fail; return false; }
     if (tx_fail) { ++g_can_tx_fail; return false; }
     if (id==0x3fe || id==0x200) {
         for (unsigned i=0;i<8;++i) if (d[i]) { ++nonzero_frames; break; }
@@ -54,7 +55,7 @@ bool can2_send(uint16_t id,const uint8_t d[8]) {
 }
 static void reset(void) {
     now=cycle_count=nonzero_frames=enable_frames=cancel_count=0;
-    tx_fail=enabled=false; g_can_tx_fail=g_can_rx_overflow=0;
+    tx_fail=fail_next_wheel=enabled=false; g_can_tx_fail=g_can_rx_overflow=0;
     memset(raw_counts,0,sizeof(raw_counts));
     snapshots=late_remote_change=0;
     advance_snapshot_clock=false;
@@ -83,6 +84,86 @@ static int arm(void) {
     CHECK(g_chassis.mode==CONTROL_ACTIVE && enable_frames>0);
     return 0;
 }
+#ifdef RL_PROFILE_SEATED_SHADOW
+#ifdef RL_PROFILE_SEATED_RESIDUAL
+static int test_field_seated_stop(void) {
+    /* Field capture 20261119_181319, snapshot a. Hold encoder positions fixed
+     * with synthetic fresh feedback. This checks control logic, not mechanics. */
+    const uint16_t counts[6]={654,284,3921,4253,6645,3621};
+    const float pose[4]={.99747336f,-.01354328f,.01242733f,-.06862339f};
+    const float gravity[3]={.02295638f,.02871413f,-.99932426f};
+    const float accel[3]={-.26584718f,-.20836671f,9.87227058f};
+    float peak=0;
+    reset();
+    memcpy(raw_counts,counts,sizeof(counts));
+    memcpy(g_imu.quaternion,pose,sizeof(pose));
+    memcpy(g_imu.gravity,gravity,sizeof(gravity));
+    memcpy(g_imu.accel,accel,sizeof(accel));
+    for (uint32_t t=1;t<=200;++t) {
+        step(t,2,true,true);
+        for (unsigned i=0;i<6;++i) {
+            const float cap=(i==2 || i==5) ? ROBOT_WHEEL_TORQUE_CAP_NM : ROBOT_LEG_TORQUE_CAP_NM;
+            float magnitude=fabsf(g_rl.motor_torque[i]);
+            CHECK(isfinite(magnitude) && magnitude<=cap);
+            peak=fmaxf(peak,magnitude);
+        }
+    }
+    CHECK(g_chassis.actor_selftest && g_startup.phase==STARTUP_GETUP);
+    CHECK(g_chassis.policy_runs>0 && peak>0 && !g_chassis.fault);
+    uint32_t prior=g_chassis.policy_runs;
+    for (uint32_t t=201;t<=240;++t) step(t,3,true,true);
+    CHECK(g_startup.phase==STARTUP_STOP && g_chassis.policy_runs==prior);
+    g_supported_session.request=1;
+    for (uint32_t t=241;t<=250;++t) step(t,3,true,true);
+    CHECK(g_supported_session.ack==1 && g_supported_session.status==1);
+    CHECK(!g_supported_session.accepted && !g_supported_session.permit);
+    for (uint32_t t=251;t<=300;++t) step(t,2,true,true);
+    CHECK(g_startup.phase==STARTUP_GETUP && g_chassis.policy_runs>prior);
+    uint32_t expiry=300U+ROBOT_REMOTE_TIMEOUT_MS;
+    for (uint32_t t=301;t<=expiry;++t) step(t,2,true,false);
+    CHECK(g_startup.phase==STARTUP_GETUP);
+    for (uint32_t t=expiry+1;t<=expiry+ROBOT_CONTROL_MS;++t) step(t,2,true,false);
+    CHECK((g_chassis.inhibit&2U) && g_startup.phase==STARTUP_STOP);
+    CHECK(g_chassis.mode==CONTROL_STOP && !enable_frames && !nonzero_frames);
+    return 0;
+}
+#endif
+int test_seated_shadow(void) {
+#ifdef RL_PROFILE_SEATED_RESIDUAL
+    int field_error=test_field_seated_stop();
+    if (field_error) return field_error;
+#endif
+    reset();
+    const float signs[]=ROBOT_ENCODER_SIGNS, reference[]=ROBOT_ENCODER_REFERENCE_RAD;
+    const float arm_ref[]=ROBOT_ARM_REFERENCE_RAD;
+    /* Supply the exported standing joint pose through the actual encoder path. */
+    for (unsigned h=0;h<=3;h+=3) {
+        float side=h==0 ? 1.f : -1.f;
+        float beta=side*rl_default_q[h+1]+RL_PI/2;
+        float hip=side*rl_default_q[h];
+        float arms[2]={hip,hip+2*atan2f(sinf(beta),RL_LINK_RATIO+cosf(beta))};
+        for (unsigned j=0;j<2;++j) {
+            float encoder=reference[h+j]+signs[h+j]*(arms[j]-arm_ref[h+j]);
+            long count=lroundf(encoder*8192/(2*RL_PI));
+            raw_counts[h+j]=(uint16_t)((count%8192+8192)%8192);
+        }
+    }
+    g_imu.accel[2]=9.81f;
+    g_imu.gravity[2]=-.98f; /* outside the eight-degree standing window */
+    for (uint32_t t=1;t<=100;++t) step(t,2,true,true);
+    CHECK(g_startup.phase==STARTUP_GETUP && g_chassis.policy_runs>0);
+    g_imu.gravity[2]=-1;
+    for (uint32_t t=101;t<=1250;++t) step(t,2,true,true);
+    CHECK(g_startup.phase==STARTUP_HANDOFF && g_startup.balance_weight>0 && g_startup.balance_weight<1);
+    for (uint32_t t=1251;t<=1500;++t) step(t,2,true,true);
+    CHECK(g_startup.phase==STARTUP_BALANCE && g_startup.balance_weight==1 && !g_chassis.fault);
+    uint32_t runs=g_chassis.policy_runs;
+    for (uint32_t t=1501;t<=1540;++t) step(t,3,true,true);
+    CHECK(g_startup.phase==STARTUP_STOP && g_chassis.policy_runs==runs);
+    CHECK(g_chassis.mode==CONTROL_STOP && enable_frames==0 && nonzero_frames==0);
+    return 0;
+}
+#endif
 int test_chassis(void) {
 #if ROBOT_SUPPORTED_SOFTWARE_TRIGGER
     reset();
@@ -207,6 +288,11 @@ int test_chassis(void) {
     step(381,1,true,true); step(382,1,true,true);
     CHECK(g_chassis.mode==CONTROL_FAULT && nonzero_frames==before);
 
+    reset(); error=arm(); if (error) return error;
+    fail_next_wheel=true;
+    uint32_t previous_cancels=cancel_count;
+    step(381,1,true,true); step(382,1,true,true);
+    CHECK(g_chassis.mode==CONTROL_FAULT && g_chassis.fault==1 && cancel_count>previous_cancels);
     reset(); error=arm(); if (error) return error;
     tx_fail=true; step(381,1,true,true); step(382,1,true,true);
     CHECK(g_chassis.mode==CONTROL_FAULT && g_chassis.fault==1);

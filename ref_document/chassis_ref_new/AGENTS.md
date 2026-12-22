@@ -28,3 +28,4 @@ removed. Do not regenerate over runtime initialization without review.
   part of source-only work. Hardware work requires its own user instruction.
 - No CAN parameter writes, auto zeroing, arbitrary ID scanning or pulse motion
   belongs in this control application. Original scan code is in `archive`.
+- 能查证的主动查证，能计算的主动计算，能执行的直接执行

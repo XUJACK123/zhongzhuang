@@ -8,6 +8,9 @@
 #endif
 #include <math.h>
 #include <string.h>
+#ifdef RL_PROFILE_SEATED_SHADOW
+#include "seated_sequence.h"
+#endif
 
 float rl_clip(float x, float lo, float hi) { return fminf(hi, fmaxf(lo, x)); }
 float rl_wrap(float x) { return atan2f(sinf(x), cosf(x)); }
@@ -30,6 +33,20 @@ static bool dense(const float *x, unsigned in, float *y, unsigned out,
     }
     return true;
 }
+#ifdef RL_PROFILE_SEATED_RESIDUAL
+#include "seated_residual.h"
+#endif
+#if defined(RL_PROFILE_HIP_TRIM) && !defined(RL_PROFILE_SEATED_SHADOW)
+#error "Shared hip feedback must be validated in a seated shadow profile"
+#endif
+#ifdef RL_PROFILE_HIP_TRIM
+static void shared_hip_feedback(const float obs[31],float action[6]) {
+    float trim=rl_clip(RL_PROFILE_HIP_SPEED*obs[29]+RL_PROFILE_HIP_POSITION*obs[25],
+                       -RL_PROFILE_HIP_TRIM,RL_PROFILE_HIP_TRIM);
+    action[0]+=trim;
+    action[3]-=trim;
+}
+#endif
 bool rl_actor(RlNetwork *n, const float obs[31], float action[6]) {
     if (!finite_array(obs,31) ||
         !dense(obs,31,n->hidden1,128,rl_w0,rl_b0,true) ||
@@ -38,11 +55,25 @@ bool rl_actor(RlNetwork *n, const float obs[31], float action[6]) {
         !dense(n->hidden3,32,action,6,rl_w3,rl_b3,false)) {
         memset(action,0,6*sizeof(float)); return false;
     }
+#ifdef RL_PROFILE_HIP_TRIM
+    shared_hip_feedback(obs,action);
+#endif
+#ifdef RL_PROFILE_SEATED_RESIDUAL
+    return seated_balance(obs,action);
+#endif
     return true;
 }
 bool rl_getup_model_available(void) { return RL_PROFILE_HAS_GETUP != 0; }
 bool rl_getup_actor(RlNetwork *n, const float obs[31], float action[6]) {
 #if RL_PROFILE_HAS_GETUP
+#if defined(RL_PROFILE_SEATED_SHADOW) && !defined(RL_PROFILE_SEATED_RESIDUAL)
+    if (!finite_array(obs,31)) { memset(action,0,6*sizeof(float)); return false; }
+    int motion=seated_motion(obs,rlg_thresholds);
+    if (motion>=0) {
+        memcpy(action,rlg_motions+6*motion,6*sizeof(float));
+        return finite_array(action,6);
+    }
+#endif
     if (!finite_array(obs,31) ||
         !dense(obs,31,n->hidden1,128,rlg_w0,rlg_b0,true) ||
         !dense(n->hidden1,128,n->hidden2,64,rlg_w1,rlg_b1,true) ||
@@ -50,6 +81,12 @@ bool rl_getup_actor(RlNetwork *n, const float obs[31], float action[6]) {
         !dense(n->hidden3,32,action,6,rlg_w3,rlg_b3,false)) {
         memset(action,0,6*sizeof(float)); return false;
     }
+#ifdef RL_PROFILE_HIP_TRIM
+    shared_hip_feedback(obs,action);
+#endif
+#ifdef RL_PROFILE_SEATED_RESIDUAL
+    return seated_rise(obs,action);
+#endif
     return true;
 #else
     (void)n; (void)obs;
@@ -72,11 +109,14 @@ static float knee_ratio(float alpha) {
 }
 bool rl_motor_to_joint(const float arm[6], const float speed[6], float q[6], float qd[6]) {
     if (!finite_array(arm,6) || !finite_array(speed,6)) return false;
+    /* Validate both assembly branches before publishing either leg's angles. */
+    float alpha_by_side[2]={arm[1]-arm[0],arm[4]-arm[3]};
+    for (unsigned i=0;i<2;++i)
+        if (!(alpha_by_side[i] > -2*RL_PI+0.001f && alpha_by_side[i] < -0.001f)) return false;
     memcpy(q,arm,6*sizeof(float)); memcpy(qd,speed,6*sizeof(float));
     for (unsigned h=0; h<=3; h+=3) {
         unsigned k=h+1; float sign=h==0 ? 1.0f : -1.0f;
-        float alpha=arm[k]-arm[h]; /* branch must be established by absolute calibration */
-        if (!(alpha > -2*RL_PI+0.001f && alpha < -0.001f)) return false;
+        float alpha=alpha_by_side[h/3];
         float beta=alpha*0.5f+asinf(RL_LINK_RATIO*sinf(alpha*0.5f));
         float ratio=knee_ratio(alpha);
         q[h]=sign*arm[h]; q[k]=sign*(beta-RL_PI*0.5f);

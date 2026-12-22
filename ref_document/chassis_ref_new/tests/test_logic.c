@@ -134,6 +134,15 @@ int test_logic(void) {
     CHECK(fabsf(rolling.xy[0]-3*ROBOT_WHEEL_RADIUS_M*0.005f)<1e-6f);
     CHECK(estimator_update(&estimator,&rolling,identity,arm,stationary_speed,omega,10,0.005f));
     CHECK(rolling.qd[0]==0); /* actual position differences override feedback speed */
+    float previous_q[6],previous_qd[6];
+    memcpy(previous_q,qback,sizeof(qback)); memcpy(previous_qd,vback,sizeof(vback));
+    for (unsigned h=0;h<=3;h+=3) {
+        float saved=arm[h+1];
+        arm[h+1]=arm[h]-2*RL_PI-0.47f;
+        CHECK(!rl_motor_to_joint(arm,ms,qback,vback));
+        CHECK(memcmp(qback,previous_q,sizeof(qback))==0 && memcmp(vback,previous_qd,sizeof(vback))==0);
+        arm[h+1]=saved;
+    }
     arm[1]=arm[0]; CHECK(!rl_motor_to_joint(arm,ms,qback,vback));
 
     RlMeasurement m={0}; memcpy(m.q,rl_default_q,sizeof(m.q)); m.gravity[2]=-1;

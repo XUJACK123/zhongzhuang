@@ -33,11 +33,47 @@ volatile uint32_t g_boot_reset_flags;
 static void SystemClock_Config(void);
 static void PeriphCommonClock_Config(void);
 
+#ifdef ROBOT_HISTORY_GETUP
+static void history_cache_init(void)
+{
+    /* Weight reads benefit from the data cache. The debugger reads the AXI
+     * trace directly, so keep that SRAM region coherent without cache flushes. */
+    MPU_Region_InitTypeDef region = {
+        .Enable = MPU_REGION_ENABLE,
+        .Number = MPU_REGION_NUMBER0,
+        .BaseAddress = 0x08000000U,
+        .Size = MPU_REGION_SIZE_1MB,
+        .TypeExtField = MPU_TEX_LEVEL0,
+        .AccessPermission = MPU_REGION_PRIV_RO,
+        .DisableExec = MPU_INSTRUCTION_ACCESS_ENABLE,
+        .IsShareable = MPU_ACCESS_NOT_SHAREABLE,
+        .IsCacheable = MPU_ACCESS_CACHEABLE,
+        .IsBufferable = MPU_ACCESS_BUFFERABLE,
+    };
+    HAL_MPU_Disable();
+    HAL_MPU_ConfigRegion(&region);
+    region.Number = MPU_REGION_NUMBER1;
+    region.BaseAddress = 0x24000000U;
+    region.Size = MPU_REGION_SIZE_128KB;
+    region.TypeExtField = MPU_TEX_LEVEL1;
+    region.AccessPermission = MPU_REGION_FULL_ACCESS;
+    region.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+    region.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+    region.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+    HAL_MPU_ConfigRegion(&region);
+    HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
+    SCB_EnableDCache();
+}
+#endif
+
 int main(void)
 {
     g_boot_reset_flags=RCC->RSR;
     RCC->RSR|=RCC_RSR_RMVF; /* retain this boot's cause in RAM; next reset is unambiguous */
     SCB_EnableICache();
+#ifdef ROBOT_HISTORY_GETUP
+    history_cache_init();
+#endif
     HAL_Init();
     SystemClock_Config();
     PeriphCommonClock_Config();

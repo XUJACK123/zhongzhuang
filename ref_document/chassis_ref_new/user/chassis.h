@@ -15,6 +15,11 @@ typedef struct {
 /* Inhibit: 1 config,2 remote,4 motors,8 IMU,16 bus,32 geometry,64 tilt,
  * 128 policy selftest,256 waiting for standing-entry pose/neutral/stability.
  * Fault: 1 TX,2 timing,3 policy,4 torque,5 startup,6 bounded supported trial stop. */
+/* Continuous controller rearms after returning S1 down. */
+typedef struct {
+    uint32_t down_seen, used, started, entry_rejected, stop_reason;
+} SeatedTrial;
+extern SeatedTrial g_seated_trial;
 extern ChassisDebug g_chassis;
 extern RlController g_rl;
 extern RlMeasurement g_measurement;
